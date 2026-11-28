@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MNIST Rakam Sınıflandırma - Kamera (TF.js)</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            text-align: center;
+            background-color: #f0f2f5;
+            padding: 20px;
+        }
+        .container {
+            max-width: 550px;
+            margin: 0 auto;
+            background: white;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.1);
+        }
+        .video-container {
+            position: relative;
+            display: inline-block;
+            background: #000;
+            border-radius: 8px;
+            overflow: hidden;
+            border: 3px solid #333;
+            margin-bottom: 15px;
+        }
+        video {
+            display: block;
+            transform: scaleX(-1); /* Ayna efekti */
+        }
+        /* Merkeze odaklanma çerçevesi */
+        .focus-box {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 150px;
+            height: 150px;
+            margin-top: -75px;
+            margin-left: -75px;
+            border: 3px dashed #ffc107;
+            box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.5);
+            pointer-events: none;
+            border-radius: 8px;
+        }
+        .btn {
+            padding: 12px 24px;
+            font-size: 18px;
+            background-color: #28a745;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            margin: 5px;
+        }
+        .btn:hover { background-color: #218838; }
+        .btn:disabled { background-color: #9aa5ad; cursor: not-allowed; }
+        #result {
+            font-size: 26px;
+            font-weight: bold;
+            color: #007bff;
+            margin-top: 15px;
+        }
+        #status { color: #666; font-style: italic; }
+        canvas { display: none; } /* Gizli analiz kanvası */
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>Kameradan Rakam Tahmini</h2>
+    <p id="status">Kamera başlatılıyor ve model yükleniyor...</p>
+
+    <div class="video-container">
+        <video id="webcam" width="400" height="300" autoplay playsinline muted></video>
+        <!-- Kullanıcıya rakamı nereye tutacağını gösteren kılavuz kutu -->
+        <div class="focus-box"></div>
+    </div>
+
+    <div>
+        <button class="btn" onclick="predictFromCamera()" id="predictBtn" disabled>Fotoğraf Çek ve Tahmin Et</button>
+    </div>
+
+    <div id="result"></div>
+    <canvas id="captureCanvas" width="150" height="150"></canvas>
+</div>
+
+<script>
+    let model;
+    let cameraReady = false;
+    let modelReady = false;
+
+    const video = document.getElementById('webcam');
+    const canvas = document.getElementById('captureCanvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const statusEl = document.getElementById('status');
+    const btn = document.getElementById('predictBtn');
+
+    function updateStatus() {
+        if (cameraReady && modelReady) {
+            statusEl.innerText = 'Model ve Kamera Hazır! Rakamı kutucuğa hizalayıp butona basın.';
+            btn.disabled = false;
+        }
+    }
+
+    // 1. Kamerayı Başlat
+    async function setupCamera() {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { width: 400, height: 300, facingMode: "user" },
+                audio: false
+            });
+            video.srcObject = stream;
+            await new Promise((resolve) => {
+                video.onloadedmetadata = () => resolve();
+            });
+            await video.play();
+            cameraReady = true;
+        } catch (err) {
+            statusEl.innerText = 'Kameraya erişim sağlanamadı! Lütfen izin verin.';
+            console.error(err);
+        }
+    }
+
+    // 2. Modeli kur ve ağırlıkları model.json içinden yükle
+    // (model.json TF.js formatında değil, Keras tarzı {architecture, weights} biçiminde.
+    //  Bu yüzden tf.loadLayersModel yerine modeli elle kuruyoruz.)
+    async function loadModel() {
+        try {
+            const response = await fetch('model.json');
+            if (!response.ok) throw new Error('model.json bulunamadı (HTTP ' + response.status + ')');
+            const data = await response.json();
+            const w = data.weights;
+
+            // Mimari: Conv(32) -> MaxPool -> Conv(64) -> MaxPool -> Flatten -> Dense(64) -> Dense(10)
+            const m = tf.sequential();
+            m.add(tf.layers.conv2d({
+                inputShape: [28, 28, 1], filters: 32, kernelSize: 3,
+                activation: 'relu', padding: 'valid', name: 'conv2d'
+            }));
+            m.add(tf.layers.maxPooling2d({ poolSize: 2 }));
+            m.add(tf.layers.conv2d({
+                filters: 64, kernelSize: 3,
+                activation: 'relu', padding: 'valid', name: 'conv2d_1'
+            }));
+            m.add(tf.layers.maxPooling2d({ poolSize: 2 }));
+            m.add(tf.layers.flatten());
+            m.add(tf.layers.dense({ units: 64, activation: 'relu', name: 'dense' }));
+            m.add(tf.layers.dense({ units: 10, activation: 'softmax', name: 'dense_1' }));
+
+            // Ağırlıkları sırayla yükle: [kernel, bias] çiftleri
+            const order = ['conv2d', 'conv2d_1', 'dense', 'dense_1'];
+            const tensors = [];
+            for (const name of order) {
+                tensors.push(tf.tensor(w[name][0])); // kernel
+                tensors.push(tf.tensor(w[name][1])); // bias
+            }
+            m.setWeights(tensors);
+            tensors.forEach(t => t.dispose());
+
+            model = m;
+            modelReady = true;
+            updateStatus();
+        } catch (err) {
+            statusEl.innerText = 'Model yüklenirken hata oluştu: ' + err.message;
+            console.error(err);
+        }
+    }
+
+    // 3. Kameradan Görüntü Al, Ön İşlemeden Geçir ve Tahmin Et
+    async function predictFromCamera() {
+        if (!model || !cameraReady) return;
+
+        // Video'nun merkezindeki 150x150'lik alanı (focus-box) kırp
+        const cropX = (video.videoWidth - 150) / 2;
+        const cropY = (video.videoHeight - 150) / 2;
+        ctx.drawImage(video, cropX, cropY, 150, 150, 0, 0, 150, 150);
+
+        const { digit, confidence } = tf.tidy(() => {
+            // Gri tonlamalı al (1 kanal), 28x28'e küçült (bilinear: nearest'a göre çok daha net)
+            let t = tf.browser.fromPixels(canvas, 1)
+                .toFloat()
+                .resizeBilinear([28, 28]);
+
+            // Invert: beyaz kağıt / siyah yazı -> siyah arka plan / beyaz rakam (MNIST)
+            t = tf.scalar(255).sub(t);
+
+            // Kontrast germe (min-max): kameradaki gri tonları 0-1 aralığına yayar
+            const min = t.min();
+            const max = t.max();
+            t = t.sub(min).div(max.sub(min).add(1e-6));
+
+            const input = t.expandDims(0); // [1, 28, 28, 1]
+            const scores = model.predict(input).dataSync();
+            const best = scores.indexOf(Math.max(...scores));
+            return { digit: best, confidence: (scores[best] * 100).toFixed(1) };
+        });
+
+        document.getElementById('result').innerHTML =
+            `Tahmin: <span style="color:#dc3545">${digit}</span> (%${confidence})`;
+    }
+
+    // Başlangıç işlemlerini yürüt
+    async function main() {
+        await Promise.all([setupCamera(), loadModel()]);
+        updateStatus();
+    }
+
+    main();
+</script>
+
+</body>
+</html>
